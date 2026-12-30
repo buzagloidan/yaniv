@@ -11,6 +11,7 @@ import { CreateTableModal } from './CreateTableModal';
 import { JoinTableModal } from './JoinTableModal';
 import { SettingsModal } from './SettingsModal';
 import { trackEvent } from '../../analytics';
+import { isValidRoomCode } from '../../utils/roomCode';
 
 export function LobbyPage() {
   const { user, signOut } = useAuthStore();
@@ -119,7 +120,7 @@ export function LobbyPage() {
   };
 
   useEffect(() => {
-    if (!user || !/^\d{4}$/.test(sharedJoinCode)) return;
+    if (!user || !isValidRoomCode(sharedJoinCode)) return;
     if (attemptedSharedJoinRef.current === sharedJoinCode) return;
 
     attemptedSharedJoinRef.current = sharedJoinCode;

@@ -131,15 +131,16 @@ function releaseStaleRoomCodes(db: D1Database, now: number): D1PreparedStatement
 
 /**
  * Creates a table and reserves a room code for it. Returns the code, or null
- * only if all 9,000 codes belong to tables that are still active.
+ * only if every code in the range belongs to a table that is still active.
  */
 export async function createTable(
   db: D1Database,
   tableId: string,
   hostId: string,
   settings: Pick<GameSettings, 'maxPlayers' | 'yanivThreshold' | 'turnTimeoutSeconds' | 'isRanked'>,
+  codeRange: { min: number; max: number } = { min: DEFAULTS.ROOM_CODE_MIN, max: DEFAULTS.ROOM_CODE_MAX },
 ): Promise<string | null> {
-  const { ROOM_CODE_MIN: min, ROOM_CODE_MAX: max } = DEFAULTS;
+  const { min, max } = codeRange;
   const capacity = max - min + 1;
   const start = Math.floor(Math.random() * capacity) + min;
   const now = Date.now();

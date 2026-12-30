@@ -35,10 +35,10 @@ export const en = {
   },
   joinTable: {
     title: 'Join Table',
-    codePlaceholder: 'Room code (4 digits)',
+    codePlaceholder: 'Room code (6 digits)',
     join: 'Join',
     cancel: 'Cancel',
-    invalidCode: 'Please enter a 4-digit room code',
+    invalidCode: 'Please enter a 6-digit room code',
     notFound: "We couldn't find a table with that code. You can create one yourself.",
     full: 'Table is full',
     started: 'Game already started',

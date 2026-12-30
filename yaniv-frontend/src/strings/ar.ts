@@ -35,10 +35,10 @@ export const ar = {
   },
   joinTable: {
     title: 'الانضمام إلى طاولة',
-    codePlaceholder: 'كود الغرفة (4 أرقام)',
+    codePlaceholder: 'كود الغرفة (6 أرقام)',
     join: 'انضم',
     cancel: 'إلغاء',
-    invalidCode: 'يرجى إدخال كود غرفة من 4 أرقام',
+    invalidCode: 'يرجى إدخال كود غرفة من 6 أرقام',
     notFound: 'لم نعثر على طاولة بهذا الكود. يمكنك إنشاء واحدة بنفسك.',
     full: 'الطاولة ممتلئة',
     started: 'اللعبة بدأت بالفعل',

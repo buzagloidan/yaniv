@@ -45,10 +45,10 @@ export const he = {
   // ── Join table modal ──────────────────────────────────────
   joinTable: {
     title: 'הצטרפות לשולחן',
-    codePlaceholder: 'קוד חדר (4 ספרות)',
+    codePlaceholder: 'קוד חדר (6 ספרות)',
     join: 'הצטרפות',
     cancel: 'ביטול',
-    invalidCode: 'יש להזין קוד בן 4 ספרות',
+    invalidCode: 'יש להזין קוד בן 6 ספרות',
     notFound: 'לא מצאנו שולחן עם הקוד הזה. אפשר ליצור אחד חדש בעצמך.',
     full: 'השולחן מלא',
     started: 'המשחק כבר התחיל',
