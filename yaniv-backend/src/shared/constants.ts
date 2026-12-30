@@ -18,6 +18,14 @@ export const DEFAULTS = {
   // Room codes
   ROOM_CODE_MIN: 1000,
   ROOM_CODE_MAX: 9999,
+  // A table gives its room code back after this long without lobby/game activity,
+  // so the 9,000-code space never runs out. Per table status.
+  ROOM_CODE_RELEASE_AFTER_MS: {
+    cancelled: 0,
+    finished: 60 * 60 * 1000,           // tables reset to 'waiting' 15s after game over
+    waiting: 3 * 60 * 60 * 1000,
+    in_progress: 12 * 60 * 60 * 1000,   // >99% of games finish in under an hour
+  },
   // Session KV
   SESSION_TTL_SECONDS: 86_400,
   WS_TICKET_TTL_SECONDS: 60,

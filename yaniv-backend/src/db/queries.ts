@@ -104,6 +104,35 @@ export async function getTableById(db: D1Database, tableId: string): Promise<Tab
   );
 }
 
+/**
+ * SQL that frees the room codes of tables that are over or abandoned, by renaming
+ * their code to '#<table id>'. The row itself is kept for match history, and an
+ * abandoned 'waiting'/'in_progress' table is marked 'cancelled'.
+ * Bind: now, cancelled/finished/waiting/in_progress release windows (ms).
+ */
+const RELEASE_STALE_ROOM_CODES_SQL = `
+  UPDATE tables
+  SET room_code = '#' || id,
+      status = CASE WHEN status IN ('waiting', 'in_progress') THEN 'cancelled' ELSE status END
+  WHERE room_code NOT LIKE '#%'
+    AND last_activity_at <= ?1 - CASE status
+      WHEN 'cancelled'   THEN ?2
+      WHEN 'finished'    THEN ?3
+      WHEN 'waiting'     THEN ?4
+      WHEN 'in_progress' THEN ?5
+    END`;
+
+function releaseStaleRoomCodes(db: D1Database, now: number): D1PreparedStatement {
+  const windows = DEFAULTS.ROOM_CODE_RELEASE_AFTER_MS;
+  return db
+    .prepare(RELEASE_STALE_ROOM_CODES_SQL)
+    .bind(now, windows.cancelled, windows.finished, windows.waiting, windows.in_progress);
+}
+
+/**
+ * Creates a table and reserves a room code for it. Returns the code, or null
+ * only if all 9,000 codes belong to tables that are still active.
+ */
 export async function createTable(
   db: D1Database,
   tableId: string,
@@ -113,41 +142,45 @@ export async function createTable(
   const { ROOM_CODE_MIN: min, ROOM_CODE_MAX: max } = DEFAULTS;
   const capacity = max - min + 1;
   const start = Math.floor(Math.random() * capacity) + min;
+  const now = Date.now();
 
-  // Reserve a globally unused code in the same statement that creates the table.
-  // Finished/cancelled tables still own their codes under the UNIQUE constraint.
-  // A circular search visits every code at most once, including when nearly full.
-  const row = await db
-    .prepare(
-      `WITH RECURSIVE candidates(code, attempt) AS (
-         SELECT CAST(? AS INTEGER), 0
-         UNION ALL
-         SELECT CASE WHEN code = ? THEN CAST(? AS INTEGER) ELSE code + 1 END, attempt + 1
-         FROM candidates WHERE attempt + 1 < ?
-       )
-       INSERT INTO tables
-         (id, room_code, host_id, status, max_players, yaniv_threshold, turn_timeout_seconds, is_ranked, created_at)
-       SELECT ?, CAST(code AS TEXT), ?, 'waiting', ?, ?, ?, ?, ?
-       FROM candidates
-       WHERE NOT EXISTS (SELECT 1 FROM tables WHERE room_code = CAST(code AS TEXT))
-       LIMIT 1
-       RETURNING room_code`,
-    )
-    .bind(
-      start,
-      max,
-      min,
-      capacity,
-      tableId,
-      hostId,
-      settings.maxPlayers,
-      settings.yanivThreshold,
-      settings.turnTimeoutSeconds,
-      settings.isRanked ? 1 : 0,
-      Date.now(),
-    )
-    .first<{ room_code: string }>();
-  return row?.room_code ?? null;
+  // One transaction: free codes held by stale tables, then claim a free code.
+  // The circular search visits every code at most once, including when nearly full.
+  const [, insert] = await db.batch<{ room_code: string }>([
+    releaseStaleRoomCodes(db, now),
+    db
+      .prepare(
+        `WITH RECURSIVE candidates(code, attempt) AS (
+           SELECT CAST(? AS INTEGER), 0
+           UNION ALL
+           SELECT CASE WHEN code = ? THEN CAST(? AS INTEGER) ELSE code + 1 END, attempt + 1
+           FROM candidates WHERE attempt + 1 < ?
+         )
+         INSERT INTO tables
+           (id, room_code, host_id, status, max_players, yaniv_threshold, turn_timeout_seconds, is_ranked,
+            created_at, last_activity_at)
+         SELECT ?, CAST(code AS TEXT), ?, 'waiting', ?, ?, ?, ?, ?, ?
+         FROM candidates
+         WHERE NOT EXISTS (SELECT 1 FROM tables WHERE room_code = CAST(code AS TEXT))
+         LIMIT 1
+         RETURNING room_code`,
+      )
+      .bind(
+        start,
+        max,
+        min,
+        capacity,
+        tableId,
+        hostId,
+        settings.maxPlayers,
+        settings.yanivThreshold,
+        settings.turnTimeoutSeconds,
+        settings.isRanked ? 1 : 0,
+        now,
+        now,
+      ),
+  ]);
+  return insert.results[0]?.room_code ?? null;
 }
 
 export async function updateTableStatus(
@@ -156,8 +189,8 @@ export async function updateTableStatus(
   status: TableRow['status'],
   extra: { startedAt?: number; finishedAt?: number; winnerId?: string | null } = {},
 ): Promise<void> {
-  const sets: string[] = ['status = ?'];
-  const values: (string | number | null)[] = [status];
+  const sets: string[] = ['status = ?', 'last_activity_at = ?'];
+  const values: (string | number | null)[] = [status, Date.now()];
 
   if (extra.startedAt !== undefined) {
     sets.push('started_at = ?');
@@ -189,9 +222,9 @@ export async function finalizeMatchResults(
   const statements = [
     db
       .prepare(
-        'UPDATE tables SET status = ?, finished_at = ?, winner_id = ? WHERE id = ?',
+        'UPDATE tables SET status = ?, finished_at = ?, winner_id = ?, last_activity_at = ? WHERE id = ?',
       )
-      .bind('finished', finishedAt, winnerId, tableId),
+      .bind('finished', finishedAt, winnerId, finishedAt, tableId),
     ...playerResults.map(({ userId, finalScore, placement }) =>
       db
         .prepare(
@@ -301,9 +334,9 @@ export async function resetTableMetadataForNewGame(
     ),
     db
       .prepare(
-        "UPDATE tables SET status = 'waiting', started_at = NULL, finished_at = NULL, winner_id = NULL WHERE id = ?",
+        "UPDATE tables SET status = 'waiting', started_at = NULL, finished_at = NULL, winner_id = NULL, last_activity_at = ? WHERE id = ?",
       )
-      .bind(tableId),
+      .bind(Date.now(), tableId),
   ];
 
   await db.batch(statements);
@@ -323,12 +356,20 @@ export async function addTablePlayer(
   userId: string,
   seatIndex: number,
 ): Promise<void> {
-  await db
-    .prepare(
-      'INSERT OR IGNORE INTO table_players (table_id, user_id, seat_index, joined_at) VALUES (?, ?, ?, ?)',
-    )
-    .bind(tableId, userId, seatIndex, Date.now())
-    .run();
+  const now = Date.now();
+  await db.batch([
+    db
+      .prepare(
+        'INSERT OR IGNORE INTO table_players (table_id, user_id, seat_index, joined_at) VALUES (?, ?, ?, ?)',
+      )
+      .bind(tableId, userId, seatIndex, now),
+    touchTable(db, tableId, now),
+  ]);
+}
+
+/** Marks a table as recently active so its room code is not released. */
+function touchTable(db: D1Database, tableId: string, now: number): D1PreparedStatement {
+  return db.prepare('UPDATE tables SET last_activity_at = ? WHERE id = ?').bind(now, tableId);
 }
 
 /** Remove all player records for a table (called on table reset). */
@@ -342,10 +383,10 @@ export async function removeTablePlayer(
   tableId: string,
   userId: string,
 ): Promise<void> {
-  await db
-    .prepare('DELETE FROM table_players WHERE table_id = ? AND user_id = ?')
-    .bind(tableId, userId)
-    .run();
+  await db.batch([
+    db.prepare('DELETE FROM table_players WHERE table_id = ? AND user_id = ?').bind(tableId, userId),
+    touchTable(db, tableId, Date.now()),
+  ]);
 }
 
 export async function updatePlayerResult(

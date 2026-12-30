@@ -27,6 +27,7 @@ export interface TableRow {
   started_at: number | null;
   finished_at: number | null;
   winner_id: string | null;
+  last_activity_at: number | null;
 }
 
 // ============================================================
