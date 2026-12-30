@@ -8,6 +8,8 @@ import { addTablePlayer, createTable, removeTablePlayer } from '../src/db/querie
 import type { Env } from '../src/shared/types';
 
 const settings = { maxPlayers: 4, yanivThreshold: 7, turnTimeoutSeconds: 30, isRanked: false };
+// Allocation tests use a 4-digit range so fixtures stay small; production uses DEFAULTS (6 digits).
+const range = { min: 1000, max: 9999 };
 let mf: Miniflare;
 let db: D1Database;
 const HOUR = 60 * 60 * 1000;
@@ -50,13 +52,13 @@ async function seedTable(code: string, status: string, ageMs = 0) {
     .bind(`old-${code}`, code, 'host', status, at, at).run();
 }
 
-/** Fills every code from 1000 to `last` with tables last active `ageMs` ago. */
-async function fillCodes(last: number, status: string, ageMs = 0) {
+/** Fills every code from `first` to `last` with tables last active `ageMs` ago. */
+async function fillCodes(last: number, status: string, ageMs = 0, first = 1000) {
   const at = Date.now() - ageMs;
   await db.prepare(`WITH RECURSIVE codes(code) AS (
-    SELECT 1000 UNION ALL SELECT code + 1 FROM codes WHERE code < ?
+    SELECT CAST(? AS INTEGER) UNION ALL SELECT code + 1 FROM codes WHERE code < ?
   ) INSERT INTO tables (id, room_code, host_id, status, created_at, last_activity_at)
-    SELECT 'old-' || code, CAST(code AS TEXT), 'host', ?, ?, ? FROM codes`).bind(last, status, at, at).run();
+    SELECT 'old-' || code, CAST(code AS TEXT), 'host', ?, ?, ? FROM codes`).bind(first, last, status, at, at).run();
 }
 
 async function tableRow(id: string) {
@@ -68,13 +70,13 @@ describe('table room-code allocation against D1', () => {
   it.each(['finished', 'waiting', 'in_progress'])('skips codes belonging to recently active %s tables', async (status) => {
     await seedTable('1000', status);
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    expect(await createTable(db, 'new', 'host', settings)).toBe('1001');
+    expect(await createTable(db, 'new', 'host', settings, range)).toBe('1001');
     expect(await db.prepare('SELECT status FROM tables WHERE id = ?').bind('old-1000').first('status')).toBe(status);
   });
 
   it('atomically reserves distinct codes for concurrent requests with the same random start', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    const codes = await Promise.all(Array.from({ length: 8 }, (_, i) => createTable(db, `new-${i}`, 'host', settings)));
+    const codes = await Promise.all(Array.from({ length: 8 }, (_, i) => createTable(db, `new-${i}`, 'host', settings, range)));
     expect(new Set(codes).size).toBe(8);
     expect(codes.every((code) => code !== null)).toBe(true);
   });
@@ -82,14 +84,14 @@ describe('table room-code allocation against D1', () => {
   it('wraps from 9999 to 1000', async () => {
     await seedTable('9999', 'waiting');
     vi.spyOn(Math, 'random').mockReturnValue(0.99999);
-    expect(await createTable(db, 'new', 'host', settings)).toBe('1000');
+    expect(await createTable(db, 'new', 'host', settings, range)).toBe('1000');
   });
 
   it('finds the last free code and returns null only when every code is held by an active table', async () => {
     await fillCodes(9998, 'in_progress');
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    expect(await createTable(db, 'last', 'host', settings)).toBe('9999');
-    expect(await createTable(db, 'full', 'host', settings)).toBeNull();
+    expect(await createTable(db, 'last', 'host', settings, range)).toBe('9999');
+    expect(await createTable(db, 'full', 'host', settings, range)).toBeNull();
     expect(await db.prepare('SELECT id FROM tables WHERE id = ?').bind('full').first()).toBeNull();
   });
 
@@ -101,7 +103,7 @@ describe('table room-code allocation against D1', () => {
   ])('releases the code of a %s table idle for %i ms and keeps its row', async (status, ageMs) => {
     await seedTable('1000', status as string, ageMs as number);
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    expect(await createTable(db, 'new', 'host', settings)).toBe('1000');
+    expect(await createTable(db, 'new', 'host', settings, range)).toBe('1000');
     const old = await tableRow('old-1000');
     expect(old?.room_code).toBe('#old-1000');
     expect(old?.status).toBe(status === 'finished' ? 'finished' : 'cancelled');
@@ -114,14 +116,14 @@ describe('table room-code allocation against D1', () => {
   ])('keeps the code of a %s table active %i ms ago', async (status, ageMs) => {
     await seedTable('1000', status as string, ageMs as number);
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    expect(await createTable(db, 'new', 'host', settings)).toBe('1001');
+    expect(await createTable(db, 'new', 'host', settings, range)).toBe('1001');
     expect((await tableRow('old-1000'))?.room_code).toBe('1000');
   });
 
   it('recovers when every code is held by stale tables (the production outage)', async () => {
     await fillCodes(9999, 'waiting', 24 * HOUR);
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
-    expect(await createTable(db, 'new', 'host', settings)).toBe('5500');
+    expect(await createTable(db, 'new', 'host', settings, range)).toBe('5500');
     const { live } = (await db.prepare("SELECT COUNT(*) AS live FROM tables WHERE room_code NOT LIKE '#%'").first<{ live: number }>())!;
     expect(live).toBe(1);
     expect(await db.prepare("SELECT COUNT(*) AS n FROM tables WHERE status = 'cancelled'").first('n')).toBe(9000);
@@ -143,8 +145,15 @@ describe('table room-code allocation against D1', () => {
     expect((await tableRow('old-1000'))!.last_activity_at).toBeGreaterThan(Date.now() - 60_000);
   });
 
+  it('keeps legacy 4-digit tables joinable while new tables get 6-digit codes', async () => {
+    await seedTable('3655', 'waiting');
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    expect(await createTable(db, 'new', 'host', settings)).toBe('100000');
+    expect((await tableRow('old-3655'))?.room_code).toBe('3655');
+  });
+
   it('does not suppress unrelated database constraints', async () => {
-    await expect(createTable(db, 'new', 'missing-host', settings)).rejects.toThrow(/FOREIGN KEY/);
+    await expect(createTable(db, 'new', 'missing-host', settings, range)).rejects.toThrow(/FOREIGN KEY/);
   });
 });
 
@@ -170,20 +179,20 @@ describe('POST /tables', () => {
     body: JSON.stringify({ maxPlayers: 4, yanivThreshold: 7, scoreLimit: 100, isPrivateTable: true }),
   };
 
-  it('creates and initializes a table when the random code belongs to an active game', async () => {
-    await seedTable('1000', 'in_progress');
+  it('creates a table with a 6-digit code, skipping one held by an active game', async () => {
+    await seedTable('100000', 'in_progress');
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const { env, stubFetch } = envWithStub();
     const response = await app.request('http://example.com/tables', request, env);
     expect(response.status).toBe(201);
     const body = await response.json() as { tableId: string; roomCode: string };
-    expect(body.roomCode).toBe('1001');
+    expect(body.roomCode).toBe('100001');
     expect(stubFetch).toHaveBeenCalledOnce();
     expect(await db.prepare('SELECT user_id FROM table_players WHERE table_id = ?').bind(body.tableId).first('user_id')).toBe('host');
   });
 
   it('returns an actionable 503 without initializing a game when codes are exhausted', async () => {
-    await fillCodes(9999, 'in_progress');
+    await fillCodes(999_999, 'in_progress', 0, 100_000);
     const { env, stubFetch } = envWithStub();
     const response = await app.request('http://example.com/tables', request, env);
     expect(response.status).toBe(503);

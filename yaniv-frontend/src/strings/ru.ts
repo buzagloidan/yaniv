@@ -35,10 +35,10 @@ export const ru = {
   },
   joinTable: {
     title: 'Войти в стол',
-    codePlaceholder: 'Код комнаты (4 цифры)',
+    codePlaceholder: 'Код комнаты (6 цифр)',
     join: 'Войти',
     cancel: 'Отмена',
-    invalidCode: 'Введите 4-значный код комнаты',
+    invalidCode: 'Введите 6-значный код комнаты',
     notFound: 'Мы не нашли стол с таким кодом. Вы можете создать свой.',
     full: 'Стол заполнен',
     started: 'Игра уже началась',

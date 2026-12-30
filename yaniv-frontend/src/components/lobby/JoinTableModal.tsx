@@ -3,6 +3,7 @@ import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { ErrorBanner } from '../ui/ErrorBanner';
 import { useStrings } from '../../strings';
+import { ROOM_CODE_LENGTH, isValidRoomCode } from '../../utils/roomCode';
 
 interface Props {
   open: boolean;
@@ -38,7 +39,7 @@ export function JoinTableModal({ open, onClose, onJoin, initialCode = '' }: Prop
 
   const handleJoin = async () => {
     const trimmed = code.trim();
-    if (trimmed.length !== 4 || !/^\d{4}$/.test(trimmed)) {
+    if (!isValidRoomCode(trimmed)) {
       setError(s.joinTable.invalidCode);
       return;
     }
@@ -60,7 +61,7 @@ export function JoinTableModal({ open, onClose, onJoin, initialCode = '' }: Prop
         <input
           type="text"
           inputMode="numeric"
-          maxLength={4}
+          maxLength={ROOM_CODE_LENGTH}
           value={code}
           onChange={(e) => { setCode(e.target.value.replace(/\D/g, '')); setError(''); }}
           onKeyDown={(e) => e.key === 'Enter' && handleJoin()}
@@ -73,7 +74,7 @@ export function JoinTableModal({ open, onClose, onJoin, initialCode = '' }: Prop
           <Button variant="ghost" onClick={onClose} className="flex-1">
             {s.joinTable.cancel}
           </Button>
-          <Button onClick={handleJoin} disabled={loading || code.length !== 4} className="flex-1">
+          <Button onClick={handleJoin} disabled={loading || !isValidRoomCode(code)} className="flex-1">
             {s.joinTable.join}
           </Button>
         </div>

@@ -16,8 +16,9 @@ export const DEFAULTS = {
   // After this many turn timeouts in a single round, the player is eliminated
   MAX_TIMEOUT_COUNT: 2,
   // Room codes
-  ROOM_CODE_MIN: 1000,
-  ROOM_CODE_MAX: 9999,
+  // Room codes: 6 digits (900,000 codes). Older tables may still hold 4-digit codes.
+  ROOM_CODE_MIN: 100_000,
+  ROOM_CODE_MAX: 999_999,
   // A table gives its room code back after this long without lobby/game activity,
   // so the 9,000-code space never runs out. Per table status.
   ROOM_CODE_RELEASE_AFTER_MS: {
