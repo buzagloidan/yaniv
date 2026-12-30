@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 -- Active and historical game tables
+-- NOTE: migrations/0002_room_code_recycling.sql adds last_activity_at and
+-- idx_tables_live_codes. Apply migrations after this file on a fresh database.
 CREATE TABLE IF NOT EXISTS tables (
   id                   TEXT PRIMARY KEY,
   room_code            TEXT NOT NULL UNIQUE,

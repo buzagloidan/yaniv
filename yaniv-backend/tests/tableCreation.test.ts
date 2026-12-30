@@ -3,24 +3,36 @@ import { Miniflare } from 'miniflare';
 import { readFileSync } from 'node:fs';
 import { URL as NodeURL } from 'node:url';
 import app from '../src/index';
-import { createTable } from '../src/db/queries';
+import { readdirSync } from 'node:fs';
+import { addTablePlayer, createTable, removeTablePlayer } from '../src/db/queries';
 import type { Env } from '../src/shared/types';
 
 const settings = { maxPlayers: 4, yanivThreshold: 7, turnTimeoutSeconds: 30, isRanked: false };
 let mf: Miniflare;
 let db: D1Database;
+const HOUR = 60 * 60 * 1000;
+
+function sqlStatements(path: string): string[] {
+  const sql = readFileSync(new NodeURL(path, import.meta.url), 'utf8');
+  return sql.replace(/--[^\n]*/g, '').split(';').filter((statement) => statement.trim());
+}
+
+/** Applies schema.sql, then every migration in order, like a fresh deployment. */
+async function applySchema(target: D1Database) {
+  const migrations = readdirSync(new NodeURL('../migrations/', import.meta.url)).filter((f) => f.endsWith('.sql')).sort();
+  for (const file of ['../src/db/schema.sql', ...migrations.map((f) => `../migrations/${f}`)]) {
+    for (const statement of sqlStatements(file)) await target.prepare(statement).run();
+  }
+}
 
 beforeAll(async () => {
   mf = new Miniflare({
     modules: true,
     script: 'export default { fetch() { return new Response("ok"); } }',
-    d1Databases: ['DB'],
+    d1Databases: ['DB', 'MIGRATION_DB'],
   });
   db = await mf.getD1Database('DB') as unknown as D1Database;
-  const schema = readFileSync(new NodeURL('../src/db/schema.sql', import.meta.url), 'utf8');
-  for (const statement of schema.replace(/--[^\n]*/g, '').split(';').filter((sql) => sql.trim())) {
-    await db.prepare(statement).run();
-  }
+  await applySchema(db);
   await db.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').bind('host', 1, 'Host', 0, 0).run();
 });
 
@@ -31,13 +43,29 @@ beforeEach(async () => {
 afterEach(() => vi.restoreAllMocks());
 afterAll(async () => { await mf?.dispose(); });
 
-async function seedTable(code: string, status: string) {
-  await db.prepare('INSERT INTO tables (id, room_code, host_id, status, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(`old-${code}`, code, 'host', status, 0).run();
+/** Seeds a table holding `code`, last active `ageMs` ago (default: just now). */
+async function seedTable(code: string, status: string, ageMs = 0) {
+  const at = Date.now() - ageMs;
+  await db.prepare('INSERT INTO tables (id, room_code, host_id, status, created_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(`old-${code}`, code, 'host', status, at, at).run();
+}
+
+/** Fills every code from 1000 to `last` with tables last active `ageMs` ago. */
+async function fillCodes(last: number, status: string, ageMs = 0) {
+  const at = Date.now() - ageMs;
+  await db.prepare(`WITH RECURSIVE codes(code) AS (
+    SELECT 1000 UNION ALL SELECT code + 1 FROM codes WHERE code < ?
+  ) INSERT INTO tables (id, room_code, host_id, status, created_at, last_activity_at)
+    SELECT 'old-' || code, CAST(code AS TEXT), 'host', ?, ?, ? FROM codes`).bind(last, status, at, at).run();
+}
+
+async function tableRow(id: string) {
+  return db.prepare('SELECT room_code, status, last_activity_at FROM tables WHERE id = ?').bind(id)
+    .first<{ room_code: string; status: string; last_activity_at: number }>();
 }
 
 describe('table room-code allocation against D1', () => {
-  it.each(['finished', 'cancelled', 'waiting', 'in_progress'])('skips codes belonging to %s tables', async (status) => {
+  it.each(['finished', 'waiting', 'in_progress'])('skips codes belonging to recently active %s tables', async (status) => {
     await seedTable('1000', status);
     vi.spyOn(Math, 'random').mockReturnValue(0);
     expect(await createTable(db, 'new', 'host', settings)).toBe('1001');
@@ -52,20 +80,67 @@ describe('table room-code allocation against D1', () => {
   });
 
   it('wraps from 9999 to 1000', async () => {
-    await seedTable('9999', 'finished');
+    await seedTable('9999', 'waiting');
     vi.spyOn(Math, 'random').mockReturnValue(0.99999);
     expect(await createTable(db, 'new', 'host', settings)).toBe('1000');
   });
 
-  it('finds the last free code and returns null only when every code is occupied', async () => {
-    await db.prepare(`WITH RECURSIVE codes(code) AS (
-      SELECT 1000 UNION ALL SELECT code + 1 FROM codes WHERE code < 9998
-    ) INSERT INTO tables (id, room_code, host_id, status, created_at)
-      SELECT 'old-' || code, CAST(code AS TEXT), 'host', 'finished', 0 FROM codes`).run();
+  it('finds the last free code and returns null only when every code is held by an active table', async () => {
+    await fillCodes(9998, 'in_progress');
     vi.spyOn(Math, 'random').mockReturnValue(0);
     expect(await createTable(db, 'last', 'host', settings)).toBe('9999');
     expect(await createTable(db, 'full', 'host', settings)).toBeNull();
     expect(await db.prepare('SELECT id FROM tables WHERE id = ?').bind('full').first()).toBeNull();
+  });
+
+  it.each([
+    ['cancelled', 0],
+    ['finished', 1 * HOUR + 1],
+    ['waiting', 3 * HOUR + 1],
+    ['in_progress', 12 * HOUR + 1],
+  ])('releases the code of a %s table idle for %i ms and keeps its row', async (status, ageMs) => {
+    await seedTable('1000', status as string, ageMs as number);
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    expect(await createTable(db, 'new', 'host', settings)).toBe('1000');
+    const old = await tableRow('old-1000');
+    expect(old?.room_code).toBe('#old-1000');
+    expect(old?.status).toBe(status === 'finished' ? 'finished' : 'cancelled');
+  });
+
+  it.each([
+    ['finished', 1 * HOUR - 60_000],
+    ['waiting', 3 * HOUR - 60_000],
+    ['in_progress', 12 * HOUR - 60_000],
+  ])('keeps the code of a %s table active %i ms ago', async (status, ageMs) => {
+    await seedTable('1000', status as string, ageMs as number);
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    expect(await createTable(db, 'new', 'host', settings)).toBe('1001');
+    expect((await tableRow('old-1000'))?.room_code).toBe('1000');
+  });
+
+  it('recovers when every code is held by stale tables (the production outage)', async () => {
+    await fillCodes(9999, 'waiting', 24 * HOUR);
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    expect(await createTable(db, 'new', 'host', settings)).toBe('5500');
+    const { live } = (await db.prepare("SELECT COUNT(*) AS live FROM tables WHERE room_code NOT LIKE '#%'").first<{ live: number }>())!;
+    expect(live).toBe(1);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM tables WHERE status = 'cancelled'").first('n')).toBe(9000);
+  });
+
+  it('uses the partial index so the cleanup does not scan released history', async () => {
+    const plan = await db.prepare(`EXPLAIN QUERY PLAN UPDATE tables SET room_code = '#' || id
+      WHERE room_code NOT LIKE '#%' AND last_activity_at <= ?1 - CASE status WHEN 'cancelled' THEN ?2 ELSE ?3 END`)
+      .bind(1, 2, 3).all<{ detail: string }>();
+    expect(plan.results.map((row) => row.detail).join('\n')).toMatch(/idx_tables_live_codes/);
+  });
+
+  it('refreshes activity when players join or leave, so lobbies in use keep their code', async () => {
+    await seedTable('1000', 'waiting', 2 * HOUR);
+    await addTablePlayer(db, 'old-1000', 'host', 0);
+    expect((await tableRow('old-1000'))!.last_activity_at).toBeGreaterThan(Date.now() - 60_000);
+    await db.prepare('UPDATE tables SET last_activity_at = 0 WHERE id = ?').bind('old-1000').run();
+    await removeTablePlayer(db, 'old-1000', 'host');
+    expect((await tableRow('old-1000'))!.last_activity_at).toBeGreaterThan(Date.now() - 60_000);
   });
 
   it('does not suppress unrelated database constraints', async () => {
@@ -95,8 +170,8 @@ describe('POST /tables', () => {
     body: JSON.stringify({ maxPlayers: 4, yanivThreshold: 7, scoreLimit: 100, isPrivateTable: true }),
   };
 
-  it('creates and initializes a table when the random code belongs to a finished game', async () => {
-    await seedTable('1000', 'finished');
+  it('creates and initializes a table when the random code belongs to an active game', async () => {
+    await seedTable('1000', 'in_progress');
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const { env, stubFetch } = envWithStub();
     const response = await app.request('http://example.com/tables', request, env);
@@ -108,14 +183,30 @@ describe('POST /tables', () => {
   });
 
   it('returns an actionable 503 without initializing a game when codes are exhausted', async () => {
-    await db.prepare(`WITH RECURSIVE codes(code) AS (
-      SELECT 1000 UNION ALL SELECT code + 1 FROM codes WHERE code < 9999
-    ) INSERT INTO tables (id, room_code, host_id, status, created_at)
-      SELECT 'old-' || code, CAST(code AS TEXT), 'host', 'finished', 0 FROM codes`).run();
+    await fillCodes(9999, 'in_progress');
     const { env, stubFetch } = envWithStub();
     const response = await app.request('http://example.com/tables', request, env);
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: 'No room codes available. Please try again later.' });
     expect(stubFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('0002_room_code_recycling migration', () => {
+  it('backfills last_activity_at from the latest known timestamp of each existing table', async () => {
+    const legacy = await mf.getD1Database('MIGRATION_DB') as unknown as D1Database;
+    for (const statement of sqlStatements('../src/db/schema.sql')) await legacy.prepare(statement).run();
+    await legacy.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)').bind('host', 1, 'Host', 0, 0).run();
+    await legacy.prepare(`INSERT INTO tables (id, room_code, host_id, status, created_at, started_at, finished_at) VALUES
+      ('a', '1000', 'host', 'waiting', 100, NULL, NULL),
+      ('b', '1001', 'host', 'in_progress', 100, 200, NULL),
+      ('c', '1002', 'host', 'finished', 100, 200, 300)`).run();
+    for (const statement of sqlStatements('../migrations/0002_room_code_recycling.sql')) await legacy.prepare(statement).run();
+    const rows = await legacy.prepare('SELECT id, last_activity_at FROM tables ORDER BY id').all();
+    expect(rows.results).toEqual([
+      { id: 'a', last_activity_at: 100 },
+      { id: 'b', last_activity_at: 200 },
+      { id: 'c', last_activity_at: 300 },
+    ]);
   });
 });

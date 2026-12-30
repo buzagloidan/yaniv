@@ -11,6 +11,7 @@ import {
   getUserById,
 } from '../db/queries';
 import { DEFAULTS } from '../shared/constants';
+import { trackEvent } from '../analytics';
 
 type Variables = { userId: string };
 
@@ -67,6 +68,9 @@ lobby.post('/', async (ctx) => {
     isRanked: false,
   });
   if (roomCode === null) {
+    // Every code belongs to a recently active table, even after releasing stale ones.
+    console.error('[lobby] room codes exhausted: all codes are held by active tables');
+    trackEvent(ctx.env, 'room_codes_exhausted', { user_id: userId });
     return ctx.json({ error: 'No room codes available. Please try again later.' }, 503);
   }
 
